@@ -1,0 +1,99 @@
+name: Build LCM-X
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: lcm-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      release: ${{ steps.version.outputs.release }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/electricsheephq/lcm-x/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          release="$tag-ge.${GITHUB_SHA:0:12}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && gh release view "$release" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: electricsheephq/lcm-x
+          ref: ${{ needs.resolve.outputs.tag }}
+          path: src
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest numpy hypothesis PyYAML
+      - name: Patch, test and package
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          grep -Fx "version: ${TAG#v}" src/plugin.yaml
+          bash package.sh
+          printf 'upstream %s %s\noverlay %s\n' "$TAG" "$(git -C src rev-parse HEAD)" "$GITHUB_SHA" > dist/BUILD.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hermes-lcm-x
+          path: |
+            dist/hermes-lcm-x.tar.gz
+            dist/SHA256SUMS
+            dist/BUILD.txt
+          if-no-files-found: error
+
+  release:
+    needs: [resolve, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hermes-lcm-x
+          path: dist
+      - name: Publish tested archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.resolve.outputs.release }}
+        run: |
+          set -euo pipefail
+          cd dist
+          test "$(sha256sum hermes-lcm-x.tar.gz)" = "$(cat SHA256SUMS)"
+          if ! gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "LCM-X granular endpoints $RELEASE" --notes-file BUILD.txt \
+              hermes-lcm-x.tar.gz SHA256SUMS BUILD.txt
+          fi
